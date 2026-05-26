@@ -1,0 +1,281 @@
+# ============================================================================
+# MYSQL → CSV → AWS S3 → PARQUET → SNOWFLAKE PIPELINE
+# ============================================================================
+
+# Install Required Packages:
+# pip install pandas sqlalchemy pymysql boto3 pyarrow snowflake-connector-python
+
+# ============================================================================
+# STEP 0 - IMPORT REQUIRED LIBRARIES
+# ============================================================================
+
+import os
+import boto3
+import pandas as pd
+from sqlalchemy import create_engine
+import snowflake.connector
+
+# ============================================================================
+# STEP 1 - CONNECT TO MYSQL
+# ============================================================================
+
+# MySQL Configuration
+MYSQL_HOST = "localhost"
+MYSQL_PORT = 3306
+MYSQL_DATABASE = "company_db"
+MYSQL_USER = "root"
+MYSQL_PASSWORD = "mysql_password"
+
+# Table Name
+MYSQL_TABLE = "employees"
+
+print("Connecting to MySQL...")
+
+mysql_connection_string = (
+    f"mysql+pymysql://{MYSQL_USER}:{MYSQL_PASSWORD}"
+    f"@{MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DATABASE}"
+)
+
+engine = create_engine(mysql_connection_string)
+
+print("MySQL connection successful.")
+
+# ============================================================================
+# STEP 2 - SAVE CSV LOCALLY
+# ============================================================================
+
+print("Reading data from MySQL table...")
+
+query = f"SELECT * FROM {MYSQL_TABLE}"
+
+df = pd.read_sql(query, engine)
+
+print(f"Rows Extracted: {len(df)}")
+
+# Local CSV Path
+local_csv_path = "/tmp/employees.csv"
+
+print("Saving CSV locally...")
+
+df.to_csv(local_csv_path, index=False)
+
+print(f"CSV file saved at: {local_csv_path}")
+
+# ============================================================================
+# STEP 3 - CONNECT TO AWS S3
+# ============================================================================
+
+# AWS Configuration
+AWS_ACCESS_KEY_ID = "YOUR_AWS_ACCESS_KEY"
+AWS_SECRET_ACCESS_KEY = "YOUR_AWS_SECRET_KEY"
+AWS_REGION = "ap-south-1"
+
+# S3 Bucket Details
+S3_BUCKET_NAME = "your-s3-bucket"
+S3_FOLDER = "mysql-data"
+
+print("Connecting to AWS S3...")
+
+s3_client = boto3.client(
+    "s3",
+    aws_access_key_id=AWS_ACCESS_KEY_ID,
+    aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+    region_name=AWS_REGION
+)
+
+print("Connected to AWS S3.")
+
+# ============================================================================
+# STEP 4 - UPLOAD CSV TO S3
+# ============================================================================
+
+print("Uploading CSV file to S3...")
+
+s3_csv_key = f"{S3_FOLDER}/csv/employees.csv"
+
+s3_client.upload_file(
+    local_csv_path,
+    S3_BUCKET_NAME,
+    s3_csv_key
+)
+
+print(f"CSV uploaded to:")
+print(f"s3://{S3_BUCKET_NAME}/{s3_csv_key}")
+
+# ============================================================================
+# STEP 5 - CONVERT CSV TO PARQUET
+# ============================================================================
+
+print("Converting CSV to Parquet format...")
+
+local_parquet_path = "/tmp/employees.parquet"
+
+df.to_parquet(
+    local_parquet_path,
+    engine="pyarrow",
+    compression="snappy",
+    index=False
+)
+
+print(f"Parquet file created at: {local_parquet_path}")
+
+# ============================================================================
+# STEP 6 - UPLOAD PARQUET TO S3
+# ============================================================================
+
+print("Uploading Parquet file to S3...")
+
+s3_parquet_key = f"{S3_FOLDER}/parquet/employees.parquet"
+
+s3_client.upload_file(
+    local_parquet_path,
+    S3_BUCKET_NAME,
+    s3_parquet_key
+)
+
+print(f"Parquet uploaded to:")
+print(f"s3://{S3_BUCKET_NAME}/{s3_parquet_key}")
+
+# ============================================================================
+# STEP 7 - CONNECT TO SNOWFLAKE
+# ============================================================================
+
+# Snowflake Configuration
+SNOWFLAKE_ACCOUNT = "your_account"
+SNOWFLAKE_USER = "your_user"
+SNOWFLAKE_PASSWORD = "your_password"
+
+SNOWFLAKE_WAREHOUSE = "COMPUTE_WH"
+SNOWFLAKE_DATABASE = "EMPLOYEE_DB"
+SNOWFLAKE_SCHEMA = "PUBLIC"
+SNOWFLAKE_ROLE = "ACCOUNTADMIN"
+
+print("Connecting to Snowflake...")
+
+conn = snowflake.connector.connect(
+    user=SNOWFLAKE_USER,
+    password=SNOWFLAKE_PASSWORD,
+    account=SNOWFLAKE_ACCOUNT,
+    warehouse=SNOWFLAKE_WAREHOUSE,
+    database=SNOWFLAKE_DATABASE,
+    schema=SNOWFLAKE_SCHEMA,
+    role=SNOWFLAKE_ROLE
+)
+
+cursor = conn.cursor()
+
+print("Snowflake connection successful.")
+
+# ============================================================================
+# STEP 8 - CREATE TABLE IN SNOWFLAKE
+# ============================================================================
+
+SNOWFLAKE_TABLE = "EMPLOYEES"
+
+print("Creating Snowflake table...")
+
+create_table_sql = f"""
+CREATE OR REPLACE TABLE {SNOWFLAKE_TABLE} (
+    EMP_ID INTEGER,
+    EMP_NAME STRING,
+    DEPARTMENT STRING,
+    SALARY FLOAT,
+    JOINING_DATE DATE
+);
+"""
+
+cursor.execute(create_table_sql)
+
+print("Snowflake table created successfully.")
+
+# ============================================================================
+# STEP 9 - CREATE STAGE IN SNOWFLAKE
+# ============================================================================
+
+SNOWFLAKE_STAGE = "EMPLOYEES_S3_STAGE"
+
+print("Creating Snowflake file format...")
+
+create_file_format_sql = """
+CREATE OR REPLACE FILE FORMAT parquet_format
+TYPE = PARQUET;
+"""
+
+cursor.execute(create_file_format_sql)
+
+print("Creating Snowflake stage...")
+
+create_stage_sql = f"""
+CREATE OR REPLACE STAGE {SNOWFLAKE_STAGE}
+URL = 's3://{S3_BUCKET_NAME}/{S3_FOLDER}/parquet/'
+CREDENTIALS = (
+    AWS_KEY_ID = '{AWS_ACCESS_KEY_ID}'
+    AWS_SECRET_KEY = '{AWS_SECRET_ACCESS_KEY}'
+)
+FILE_FORMAT = parquet_format;
+"""
+
+cursor.execute(create_stage_sql)
+
+print("Snowflake stage created successfully.")
+
+# ============================================================================
+# STEP 10 - UPLOAD DATA INTO SNOWFLAKE
+# ============================================================================
+
+print("Loading data into Snowflake table...")
+
+copy_into_sql = f"""
+COPY INTO {SNOWFLAKE_TABLE}
+FROM @{SNOWFLAKE_STAGE}
+FILES = ('employees.parquet')
+FILE_FORMAT = (TYPE = PARQUET)
+MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE;
+"""
+
+cursor.execute(copy_into_sql)
+
+print("Data loaded successfully into Snowflake.")
+
+# ============================================================================
+# VALIDATE DATA LOAD
+# ============================================================================
+
+print("Validating data load...")
+
+cursor.execute(f"SELECT COUNT(*) FROM {SNOWFLAKE_TABLE}")
+
+row_count = cursor.fetchone()[0]
+
+print(f"Total rows loaded into Snowflake: {row_count}")
+
+# ============================================================================
+# CLEANUP LOCAL FILES
+# ============================================================================
+
+print("Cleaning up temporary local files...")
+
+if os.path.exists(local_csv_path):
+    os.remove(local_csv_path)
+
+if os.path.exists(local_parquet_path):
+    os.remove(local_parquet_path)
+
+print("Local files removed.")
+
+# ============================================================================
+# CLOSE CONNECTIONS
+# ============================================================================
+
+cursor.close()
+conn.close()
+
+print("Snowflake connection closed.")
+
+# ============================================================================
+# PIPELINE COMPLETED
+# ============================================================================
+
+print("======================================================")
+print("MYSQL → CSV → S3 → PARQUET → SNOWFLAKE COMPLETED")
+print("======================================================")
